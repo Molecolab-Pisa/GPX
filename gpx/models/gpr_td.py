@@ -451,7 +451,7 @@ def rpcholesky_TD(
             xs = jnp.expand_dims(x[index1], axis=0)
             j2s = jnp.expand_dims(jacobian_2[index1], axis=0)
             d0kj = kernel.d0kj(xs, x, kernel_params, j2s)[index2]
-            d01kj1 = kernel.d01kj(xs, x, kernel_params, j2s, jacobian)[index2]
+            d01kj1 = _blocked_cols(lambda xb, jb: kernel.d01kj(xs, xb, kernel_params, j2s, jb), x, jacobian)[index2]
             d01kj2 = kernel.d01kj(xs, x, kernel_params, j2s, jacobian_2)[index2]
             return jnp.concatenate((d0kj, d01kj1, d01kj2), axis=0) - jnp.dot(
                 fmat, fmat[s].T
