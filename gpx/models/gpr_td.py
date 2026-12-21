@@ -763,6 +763,7 @@ def _cg_verbose(matvec, b, M, x0=None, tol=1e-5, atol=1e-7, maxiter=50000, every
             )
 
         os.replace(tmp_file, checkpoint_file)
+        print(f"[CG] Checkpoint saved at iteration {int(np.asarray(k))}: {checkpoint_file}",flush=True)
 
     def cond(s):
         k, x, r, p, gamma = s
