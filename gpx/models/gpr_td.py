@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import warnings
+import os
 from functools import partial
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
@@ -309,6 +310,27 @@ def _Ax_lhs_fun(
     return matvec
 
 
+def _blocked_cols(fn, x, jacobian, block=8):
+    """Evaluate fn(x_blk, jac_blk) -> (R, len(x_blk) * C) for `block`
+    training configurations at a time and stitch the results into
+    (R, n * C) (configuration-major columns), so the kernel never
+    sees the full training Jacobian at once."""
+    n = x.shape[0]
+    n_full, rem = divmod(n, block)
+    parts = []
+    if n_full:
+        def f(start):
+            return fn(
+                lax.dynamic_slice_in_dim(x, start, block, 0),
+                lax.dynamic_slice_in_dim(jacobian, start, block, 0),
+            )
+        res = lax.map(f, jnp.arange(n_full) * block)
+        parts.append(jnp.transpose(res, (1, 0, 2)).reshape(res.shape[1], -1))
+    if rem:
+        parts.append(fn(x[n_full * block :], jacobian[n_full * block :]))
+    return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
+
+
 @partial(jit, static_argnums=(4, 5))
 def rpcholesky_TD(
     key: KeyArray,
@@ -398,7 +420,7 @@ def rpcholesky_TD(
         def first_row():
             xs = jnp.expand_dims(x[s], axis=0)
             k = kernel.k(xs, x, kernel_params).squeeze()
-            d1kj1 = kernel.d1kj(xs, x, kernel_params, jacobian).squeeze()
+            d1kj1 = _blocked_cols(lambda xb, jb: kernel.d1kj(xs, xb, kernel_params, jb), x, jacobian).squeeze()
             if jacobian_2 is not None:
                 d1kj2 = kernel.d1kj(xs, x, kernel_params, jacobian_2).squeeze()
                 return jnp.concatenate((k, d1kj1, d1kj2), axis=0) - jnp.dot(
@@ -413,7 +435,7 @@ def rpcholesky_TD(
             xs = jnp.expand_dims(x[index1], axis=0)
             j1s = jnp.expand_dims(jacobian[index1], axis=0)
             d0kj = kernel.d0kj(xs, x, kernel_params, j1s)[index2]
-            d01kj1 = kernel.d01kj(xs, x, kernel_params, j1s, jacobian)[index2]
+            d01kj1 = _blocked_cols(lambda xb, jb: kernel.d01kj(xs, xb, kernel_params, j1s, jb), x, jacobian)[index2]
             if jacobian_2 is not None:
                 d01kj2 = kernel.d01kj(xs, x, kernel_params, j1s, jacobian_2)[index2]
                 return jnp.concatenate((d0kj, d01kj1, d01kj2), axis=0) - jnp.dot(
@@ -430,7 +452,7 @@ def rpcholesky_TD(
             xs = jnp.expand_dims(x[index1], axis=0)
             j2s = jnp.expand_dims(jacobian_2[index1], axis=0)
             d0kj = kernel.d0kj(xs, x, kernel_params, j2s)[index2]
-            d01kj1 = kernel.d01kj(xs, x, kernel_params, j2s, jacobian)[index2]
+            d01kj1 = _blocked_cols(lambda xb, jb: kernel.d01kj(xs, xb, kernel_params, j2s, jb), x, jacobian)[index2]
             d01kj2 = kernel.d01kj(xs, x, kernel_params, j2s, jacobian_2)[index2]
             return jnp.concatenate((d0kj, d01kj1, d01kj2), axis=0) - jnp.dot(
                 fmat, fmat[s].T
@@ -442,7 +464,12 @@ def rpcholesky_TD(
             else:
                 return second_row()
 
-        g = jnp.where(s < n, first_row(), false_fun())
+        if jacobian_2 is not None:
+            # run only the row type that is needed (jnp.where ran all three)
+            branch = (s >= n).astype(int) + (s >= n + n * jv_1).astype(int)
+            g = lax.switch(branch, [first_row, second_row, third_row])
+        else:
+            g = jnp.where(s < n, first_row(), false_fun())
 
         # update the i-th column of the factor matrix
         # note: 1e-6 is a jitter factor that ensures we are not dividing by 0
@@ -680,8 +707,173 @@ def _fit_dense(
     c = jnp.linalg.solve(C_mm, y_m)
     return c, mu
 
+import time
+from jax import debug
 
-@partial(jit, static_argnums=(7, 8, 9))
+def _log_matvec(matvec, every=10):
+    st = {"n": 0, "t0": None}
+    def _cb():
+        if st["t0"] is None:
+            st["t0"] = time.time()
+        st["n"] += 1
+        if st["n"] % every == 0:
+            dt = time.time() - st["t0"]
+            print(f"[CG] matvec #{st['n']}  {dt:.0f} s  ({dt/st['n']:.2f} s/iter)",
+                  flush=True)
+    def wrapped(v):
+        debug.callback(_cb)
+        return matvec(v)
+    return wrapped
+
+def _cg_verbose(matvec, b, M, x0=None, tol=1e-5, atol=1e-7, maxiter=50000, every=10, initial_state=None, checkpoint_interval=0, checkpoint_file=None):
+    """Preconditioned CG that prints ||r|| and its ratio to the stopping threshold."""
+    bnorm = jnp.linalg.norm(b)
+    thresh = jnp.maximum(tol * bnorm, atol)
+
+    if checkpoint_interval > 0 and checkpoint_file is None:
+        raise ValueError("checkpoint_file must be provided when checkpointing is enabled")
+
+    if initial_state is not None:
+        k, x, r, p, gamma = initial_state
+        k = jnp.asarray(k, dtype=jnp.int32)
+        x = jnp.asarray(x, dtype=b.dtype)
+        r = jnp.asarray(r, dtype=b.dtype)
+        p = jnp.asarray(p, dtype=b.dtype)
+        gamma = jnp.asarray(gamma, dtype=b.dtype)
+        debug.print("Resuming CG from iteration {k}", k=k)
+    else:
+        x = jnp.zeros_like(b) if x0 is None else jnp.asarray(x0, dtype=b.dtype)
+        r = b - matvec(x) if x0 is not None else b
+        z = jnp.asarray(M(r), dtype=b.dtype)
+        p = z
+        gamma = jnp.asarray(jnp.vdot(r, z), dtype=b.dtype)
+        k = jnp.asarray(0, dtype=jnp.int32)
+
+    def save_checkpoint(k, x, r, p, gamma):
+        tmp_file = checkpoint_file + ".tmp"
+
+        with open(tmp_file, "wb") as f:
+            np.savez(
+                f,
+                iteration=np.asarray(k),
+                x=np.asarray(x),
+                r=np.asarray(r),
+                p=np.asarray(p),
+                gamma=np.asarray(gamma),
+            )
+
+        os.replace(tmp_file, checkpoint_file)
+        print(f"[CG] Checkpoint saved at iteration {int(np.asarray(k))}: {checkpoint_file}",flush=True)
+
+    def cond(s):
+        k, x, r, p, gamma = s
+        return (k < maxiter) & (jnp.linalg.norm(r) > thresh)
+
+    def body(s):
+        k, x, r, p, gamma = s
+        Ap = jnp.asarray(matvec(p), dtype=b.dtype)
+        alpha = jnp.asarray(gamma / jnp.vdot(p, Ap), dtype=b.dtype)
+        x = x + alpha * p
+        r = r - alpha * Ap
+        z = jnp.asarray(M(r), dtype=b.dtype)
+        gamma_new = jnp.asarray(jnp.vdot(r, z), dtype=b.dtype)
+        p = z + (gamma_new / gamma) * p
+        k = k + 1
+        rn = jnp.linalg.norm(r)
+        lax.cond(
+            k % every == 0,
+            lambda: debug.print(
+                "[CG] iter {k}  |r| = {rn:.3e}  target = {t:.3e}  ratio = {q:.2f}",
+                k=k, rn=rn, t=thresh, q=rn / thresh),
+            lambda: None,
+        )
+
+        if checkpoint_interval > 0:
+            def save(_):
+                debug.callback(
+                    save_checkpoint, k, x, r, p, gamma_new,
+                    ordered=True,
+                )
+                return jnp.int32(0)
+
+            lax.cond(
+                k % checkpoint_interval == 0,
+                save,
+                lambda _: jnp.int32(0),
+                operand=None,
+            )
+
+        return k, x, r, p, gamma_new
+
+    k, x, r, p, gamma = lax.while_loop(cond, body, (k, x, r, p, gamma))
+
+    if checkpoint_interval > 0:
+        debug.callback(
+            save_checkpoint, k, x, r, p, gamma,
+            ordered=True,
+        )
+
+    return x
+
+def _Ax_lhs_fun_chunked(
+    x1, jacobian1_1, jacobian1_2, x2, jacobian2_1, jacobian2_2,
+    params, kernel, noise=True, block=8,
+):
+    """Same as _Ax_lhs_fun, but the columns (x2) are processed `block`
+    training configurations at a time, so the temporaries are about
+    ns2/block times smaller. The noise is added on the diagonal afterwards."""
+    ns1, _, jv1_1 = jacobian1_1.shape
+    ns2, _, jv2_1 = jacobian2_1.shape
+    has2 = jacobian2_2 is not None
+    jv2_2 = jacobian2_2.shape[2] if has2 else 0
+    jv1_2 = jacobian1_2.shape[2] if jacobian1_2 is not None else 0
+    n_full, rem = divmod(ns2, block)
+
+    if noise:
+        parts = [jnp.full((ns1,), params["sigma_targets"].value ** 2 + 1e-10),
+                 jnp.full((ns1 * jv1_1,), params["sigma_derivs"].value ** 2 + 1e-10)]
+        if jacobian1_2 is not None:
+            parts.append(jnp.full((ns1 * jv1_2,), params["sigma_derivs2"].value ** 2 + 1e-10))
+        noise_vec = jnp.concatenate(parts)
+
+    def matvec(z):
+        trail = z.shape[1:]
+        z1 = z[:ns2]
+        z2 = z[ns2 : ns2 + ns2 * jv2_1].reshape((ns2, jv2_1) + trail)
+        if has2:
+            z3 = z[ns2 + ns2 * jv2_1 :].reshape((ns2, jv2_2) + trail)
+
+        def block_product(start, size):
+            sl = lambda a: lax.dynamic_slice_in_dim(a, start, size, 0)
+            zb = [sl(z1), sl(z2).reshape((size * jv2_1,) + trail)]
+            if has2:
+                zb.append(sl(z3).reshape((size * jv2_2,) + trail))
+            mv = _Ax_lhs_fun(
+                x1, jacobian1_1, jacobian1_2,
+                sl(x2), sl(jacobian2_1), sl(jacobian2_2) if has2 else None,
+                params, kernel, noise=False,
+            )
+            return mv(jnp.concatenate(zb, axis=0))
+
+        acc = jnp.zeros((ns1 + ns1 * jv1_1 + ns1 * jv1_2,) + trail, dtype=z.dtype)
+        if n_full > 0:
+            def body(acc, start):
+                product = block_product(start, block)
+                product = jnp.asarray(product, dtype=acc.dtype)
+                return acc + product, None
+            acc, _ = lax.scan(body, acc, jnp.arange(n_full) * block)
+        if rem:
+            product = block_product(n_full * block, rem)
+            acc = acc + jnp.asarray(product, dtype=acc.dtype)
+        if noise:
+            noise_term = noise_vec.reshape((-1,) + (1,) * len(trail)) * z
+            acc = acc + jnp.asarray(noise_term, dtype=acc.dtype)
+        return acc
+
+    return matvec
+
+
+@partial(jit, static_argnums=(7, 8, 9, 13, 14))
 def _fit_iter(
     params: ParameterDict,
     x: ArrayLike,
@@ -695,6 +887,9 @@ def _fit_iter(
     n_pivots: int,
     key_precond: KeyArray,
     c_guess: ArrayLike = None,
+    cg_state=None,
+    cg_checkpoint_interval=0,
+    cg_checkpoint_file=None,
 ) -> Tuple[Array, Array]:
     """fits a GPR on targets and
     derivatives iteratively
@@ -715,7 +910,7 @@ def _fit_iter(
         y_derivs_2 = y_derivs_2.reshape(-1, 1)
         y_m = jnp.concatenate((y_m, y_derivs_2))
 
-    matvec = _Ax_lhs_fun(
+    matvec = _Ax_lhs_fun_chunked(
         x1=x,
         jacobian1_1=jacobian,
         jacobian1_2=jacobian_2,
@@ -727,6 +922,8 @@ def _fit_iter(
         noise=True,
     )
 
+    matvec = _log_matvec(matvec)
+
     precond = _precond_rpcholesky_TD(
         x=x,
         jacobian=jacobian,
@@ -737,10 +934,8 @@ def _fit_iter(
         key=key_precond,
     )
 
-    if c_guess is not None:
-        c, _ = cg(matvec, y_m, M=precond, atol=1e-7, x0=c_guess)
-    else:
-        c, _ = cg(matvec, y_m, M=precond, atol=1e-7)
+    c = _cg_verbose(matvec, y_m, precond, x0=c_guess,initial_state=cg_state,checkpoint_interval=cg_checkpoint_interval,checkpoint_file=cg_checkpoint_file,
+)
 
     return c, mu
 
@@ -816,7 +1011,7 @@ def _predict_iter(
 
     μ_n = K_nm (K_mm + σ²)⁻¹(y - μ)
     """
-    matvec = _Ax_lhs_fun(
+    matvec = _Ax_lhs_fun_chunked(
         x1=x,
         jacobian1_1=jacobian,
         jacobian1_2=jacobian_2,
@@ -996,6 +1191,9 @@ class GPR_TD:
         n_pivots: Optional[int] = None,
         key_precond: Optional[KeyArray] = None,
         c_guess: Optional[Array] = None,
+        cg_state=None,
+        cg_checkpoint_interval: Optional[int] = 0,
+        cg_checkpoint_file: Optional[str] = None,
     ) -> ModelState:
         """fits a gaussian process on targets and
         derivatives
@@ -1018,7 +1216,8 @@ class GPR_TD:
             loss_kwargs = {}
         loss_kwargs["iterative"] = iterative
         loss_kwargs["n_pivots"] = n_pivots
-        loss_kwargs["key_precond"] = gpxargs.key_precond
+        key_precond = key_precond if key_precond is not None else gpxargs.key_precond
+        loss_kwargs["key_precond"] = key_precond
         loss_fn = loss_fn_with_args(self.state.loss_fn, loss_kwargs)
 
         if minimize:
@@ -1052,8 +1251,11 @@ class GPR_TD:
             partial(
                 _fit_iter,
                 n_pivots=n_pivots,
-                key_precond=gpxargs.key_precond,
+                key_precond=key_precond,
                 c_guess=c_guess,
+                cg_state=cg_state,
+                cg_checkpoint_interval=cg_checkpoint_interval,
+                cg_checkpoint_file=cg_checkpoint_file,
             )
             if iterative
             else _fit_dense
