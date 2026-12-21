@@ -725,16 +725,16 @@ def _log_matvec(matvec, every=10):
     return wrapped
 
 
-def _cg_verbose(matvec, b, M, x0=None, tol=1e-5, atol=1e-7, maxiter=5000, every=10):
+def _cg_verbose(matvec, b, M, x0=None, tol=1e-5, atol=1e-7, maxiter=50000, every=10):
     """Preconditioned CG that prints ||r|| and its ratio to the stopping threshold."""
     bnorm = jnp.linalg.norm(b)
     thresh = jnp.maximum(tol * bnorm, atol)
 
     x = jnp.zeros_like(b) if x0 is None else x0
     r = b - matvec(x) if x0 is not None else b
-    z = M(r)
+    z = jnp.asarray(M(r), dtype=b.dtype)
     p = z
-    gamma = jnp.vdot(r, z)
+    gamma = jnp.asarray(jnp.vdot(r, z), dtype=b.dtype)
 
     def cond(s):
         k, x, r, p, gamma = s
@@ -742,12 +742,12 @@ def _cg_verbose(matvec, b, M, x0=None, tol=1e-5, atol=1e-7, maxiter=5000, every=
 
     def body(s):
         k, x, r, p, gamma = s
-        Ap = matvec(p)
-        alpha = gamma / jnp.vdot(p, Ap)
+        Ap = jnp.asarray(matvec(p), dtype=b.dtype)
+        alpha = jnp.asarray(gamma / jnp.vdot(p, Ap), dtype=b.dtype)
         x = x + alpha * p
         r = r - alpha * Ap
-        z = M(r)
-        gamma_new = jnp.vdot(r, z)
+        z = jnp.asarray(M(r), dtype=b.dtype)
+        gamma_new = jnp.asarray(jnp.vdot(r, z), dtype=b.dtype)
         p = z + (gamma_new / gamma) * p
         k = k + 1
         rn = jnp.linalg.norm(r)
@@ -807,12 +807,16 @@ def _Ax_lhs_fun_chunked(
         acc = jnp.zeros((ns1 + ns1 * jv1_1 + ns1 * jv1_2,) + trail, dtype=z.dtype)
         if n_full > 0:
             def body(acc, start):
-                return acc + block_product(start, block), None
+                product = block_product(start, block)
+                product = jnp.asarray(product, dtype=acc.dtype)
+                return acc + product, None
             acc, _ = lax.scan(body, acc, jnp.arange(n_full) * block)
         if rem:
-            acc = acc + block_product(n_full * block, rem)
+            product = block_product(n_full * block, rem)
+            acc = acc + jnp.asarray(product, dtype=acc.dtype)
         if noise:
-            acc = acc + noise_vec.reshape((-1,) + (1,) * len(trail)) * z
+            noise_term = noise_vec.reshape((-1,) + (1,) * len(trail)) * z
+            acc = acc + jnp.asarray(noise_term, dtype=acc.dtype)
         return acc
 
     return matvec
