@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import warnings
+import os
 from functools import partial
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
@@ -724,17 +725,44 @@ def _log_matvec(matvec, every=10):
         return matvec(v)
     return wrapped
 
-
-def _cg_verbose(matvec, b, M, x0=None, tol=1e-5, atol=1e-7, maxiter=50000, every=10):
+def _cg_verbose(matvec, b, M, x0=None, tol=1e-5, atol=1e-7, maxiter=50000, every=10, initial_state=None, checkpoint_interval=0, checkpoint_file=None):
     """Preconditioned CG that prints ||r|| and its ratio to the stopping threshold."""
     bnorm = jnp.linalg.norm(b)
     thresh = jnp.maximum(tol * bnorm, atol)
 
-    x = jnp.zeros_like(b) if x0 is None else x0
-    r = b - matvec(x) if x0 is not None else b
-    z = jnp.asarray(M(r), dtype=b.dtype)
-    p = z
-    gamma = jnp.asarray(jnp.vdot(r, z), dtype=b.dtype)
+    if checkpoint_interval > 0 and checkpoint_file is None:
+        raise ValueError("checkpoint_file must be provided when checkpointing is enabled")
+
+    if initial_state is not None:
+        k, x, r, p, gamma = initial_state
+        k = jnp.asarray(k, dtype=jnp.int32)
+        x = jnp.asarray(x, dtype=b.dtype)
+        r = jnp.asarray(r, dtype=b.dtype)
+        p = jnp.asarray(p, dtype=b.dtype)
+        gamma = jnp.asarray(gamma, dtype=b.dtype)
+        debug.print("Resuming CG from iteration {k}", k=k)
+    else:
+        x = jnp.zeros_like(b) if x0 is None else jnp.asarray(x0, dtype=b.dtype)
+        r = b - matvec(x) if x0 is not None else b
+        z = jnp.asarray(M(r), dtype=b.dtype)
+        p = z
+        gamma = jnp.asarray(jnp.vdot(r, z), dtype=b.dtype)
+        k = jnp.asarray(0, dtype=jnp.int32)
+
+    def save_checkpoint(k, x, r, p, gamma):
+        tmp_file = checkpoint_file + ".tmp"
+
+        with open(tmp_file, "wb") as f:
+            np.savez(
+                f,
+                iteration=np.asarray(k),
+                x=np.asarray(x),
+                r=np.asarray(r),
+                p=np.asarray(p),
+                gamma=np.asarray(gamma),
+            )
+
+        os.replace(tmp_file, checkpoint_file)
 
     def cond(s):
         k, x, r, p, gamma = s
@@ -758,11 +786,33 @@ def _cg_verbose(matvec, b, M, x0=None, tol=1e-5, atol=1e-7, maxiter=50000, every
                 k=k, rn=rn, t=thresh, q=rn / thresh),
             lambda: None,
         )
+
+        if checkpoint_interval > 0:
+            def save(_):
+                debug.callback(
+                    save_checkpoint, k, x, r, p, gamma_new,
+                    ordered=True,
+                )
+                return jnp.int32(0)
+
+            lax.cond(
+                k % checkpoint_interval == 0,
+                save,
+                lambda _: jnp.int32(0),
+                operand=None,
+            )
+
         return k, x, r, p, gamma_new
 
-    k, x, r, p, gamma = lax.while_loop(cond, body, (0, x, r, p, gamma))
-    return x
+    k, x, r, p, gamma = lax.while_loop(cond, body, (k, x, r, p, gamma))
 
+    if checkpoint_interval > 0:
+        debug.callback(
+            save_checkpoint, k, x, r, p, gamma,
+            ordered=True,
+        )
+
+    return x
 
 def _Ax_lhs_fun_chunked(
     x1, jacobian1_1, jacobian1_2, x2, jacobian2_1, jacobian2_2,
@@ -822,7 +872,7 @@ def _Ax_lhs_fun_chunked(
     return matvec
 
 
-@partial(jit, static_argnums=(7, 8, 9))
+@partial(jit, static_argnums=(7, 8, 9, 13, 14))
 def _fit_iter(
     params: ParameterDict,
     x: ArrayLike,
@@ -836,6 +886,9 @@ def _fit_iter(
     n_pivots: int,
     key_precond: KeyArray,
     c_guess: ArrayLike = None,
+    cg_state=None,
+    cg_checkpoint_interval=0,
+    cg_checkpoint_file=None,
 ) -> Tuple[Array, Array]:
     """fits a GPR on targets and
     derivatives iteratively
@@ -880,10 +933,8 @@ def _fit_iter(
         key=key_precond,
     )
 
-    if c_guess is not None:
-        c = _cg_verbose(matvec, y_m, precond, x0=c_guess)
-    else:
-        c = _cg_verbose(matvec, y_m, precond)
+    c = _cg_verbose(matvec, y_m, precond, x0=c_guess,initial_state=cg_state,checkpoint_interval=cg_checkpoint_interval,checkpoint_file=cg_checkpoint_file,
+)
 
     return c, mu
 
@@ -1139,6 +1190,9 @@ class GPR_TD:
         n_pivots: Optional[int] = None,
         key_precond: Optional[KeyArray] = None,
         c_guess: Optional[Array] = None,
+        cg_state=None,
+        cg_checkpoint_interval: Optional[int] = 0,
+        cg_checkpoint_file: Optional[str] = None,
     ) -> ModelState:
         """fits a gaussian process on targets and
         derivatives
@@ -1161,7 +1215,8 @@ class GPR_TD:
             loss_kwargs = {}
         loss_kwargs["iterative"] = iterative
         loss_kwargs["n_pivots"] = n_pivots
-        loss_kwargs["key_precond"] = gpxargs.key_precond
+        key_precond = key_precond if key_precond is not None else gpxargs.key_precond
+        loss_kwargs["key_precond"] = key_precond
         loss_fn = loss_fn_with_args(self.state.loss_fn, loss_kwargs)
 
         if minimize:
@@ -1195,8 +1250,11 @@ class GPR_TD:
             partial(
                 _fit_iter,
                 n_pivots=n_pivots,
-                key_precond=gpxargs.key_precond,
+                key_precond=key_precond,
                 c_guess=c_guess,
+                cg_state=cg_state,
+                cg_checkpoint_interval=cg_checkpoint_interval,
+                cg_checkpoint_file=cg_checkpoint_file,
             )
             if iterative
             else _fit_dense
